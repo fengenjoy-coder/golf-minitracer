@@ -1,0 +1,13 @@
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.DS_Store
+node_modules/
+output/
+projects/
+*.mp4
+*.mov
+*.m4v
+*.wav
+*.log

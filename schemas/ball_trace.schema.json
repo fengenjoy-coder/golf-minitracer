@@ -1,0 +1,42 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "BallTrace",
+  "description": "高尔夫击球飞行追踪线契约：由 track_ball.py 生成，驱动 Remotion BallTrace 与 render_ball_trace.py",
+  "type": "object",
+  "required": [
+    "width", "height", "fps", "impact_frame", "start_frame", "end_frame",
+    "tee_xy", "landing_xy", "uniform_path", "frame_tips"
+  ],
+  "properties": {
+    "source": { "type": "string" },
+    "width": { "type": "integer", "minimum": 1 },
+    "height": { "type": "integer", "minimum": 1 },
+    "fps": { "type": "number", "exclusiveMinimum": 0 },
+    "impact_frame": { "type": "integer", "minimum": 0, "description": "击球帧（源素材帧号）" },
+    "start_frame": { "type": "integer", "minimum": 0 },
+    "end_frame": { "type": "integer", "minimum": 0, "description": "落地帧（源素材帧号）" },
+    "hold_frames": { "type": "integer", "minimum": 0, "default": 30 },
+    "fade_frames": { "type": "integer", "minimum": 0, "default": 20 },
+    "total_length_px": { "type": "number" },
+    "tee_xy": { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2 },
+    "apex_xy": { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2 },
+    "landing_xy": { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2 },
+    "uniform_path": {
+      "type": "array",
+      "minItems": 2,
+      "items": { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2 },
+      "description": "等弧长重采样的空间平滑路径点 [x, y]"
+    },
+    "frame_tips": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["frame", "u"],
+        "properties": {
+          "frame": { "type": "integer" },
+          "u": { "type": "number", "minimum": 0, "maximum": 1 }
+        }
+      }
+    }
+  }
+}
