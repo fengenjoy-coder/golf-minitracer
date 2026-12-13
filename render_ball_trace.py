@@ -137,7 +137,7 @@ def compute_ground_projection(path_pts, apex_u, tee_xy, hole_xy, W, H, horizon_y
         y_gnd[up] = y_gnd_apex + (y_tee - y_gnd_apex) * np.power(t_up, 1.4)
         dn = ~up
         t_dn = np.clip((y_b[dn] - y_apex) / max(1.0, y_hole - y_apex), 0.0, 1.0)
-        y_gnd[dn] = y_gnd_apex + (y_hole - y_gnd_apex) * np.power(t_dn, 0.8)
+        y_gnd[dn] = y_gnd_apex + (y_hole - y_gnd_apex) * np.power(t_dn, 1.4)
 
     # 同一深度 Z 下，垂直 3D 投影朝地底灭点汇聚（保持与 pts[i] 严格同索引）
     x_nadir, y_nadir = W * 0.5, H * 2.4
@@ -151,20 +151,19 @@ def compute_ground_projection(path_pts, apex_u, tee_xy, hole_xy, W, H, horizon_y
         gnd_pts[-1] = hole
     return gnd_pts, y_h
 
-def build_anchor_camera_track(frames, end_f, tee_ref, hole_ref):
-    """持续刚性物体参考系追踪：
+def build_anchor_camera_track(frames, end_f, tee_ref, hole_ref, start_f=0):
+    """持续刚性物体参考系双向追踪（start_f .. T-1，统一映射到 end_f 参考系）：
     1) 在参考帧 end_f 选取静态树干/草地/球座与洞口周围的高对比刚性特征（排除球手、树叶与旗面）；
-    2) 全程持续追踪同一批物理点（出画或正反向误差>0.5px 才淘汰，绝不在固定旧掩码里重新选点）；
+    2) 从 end_f 同时向后追踪至 start_f、向前追踪至 T-1，持续追踪同一批物理点（正反向误差>0.5px 才淘汰）；
     3) 球座与洞口特征 3 倍加权 + 确定性 LMEDS 拟合 4DOF 相似变换（无随机 RANSAC 抖动）；
-    4) 双锚点残差校正 + 15帧三次 Savitzky-Golay 低通，输出丝滑无抽动的 zoom/pan 矩阵。
+    4) 双锚点残差校正 + 17帧三次 Savitzky-Golay 低通，输出丝滑无抽动的 zoom/pan 矩阵。
     """
     from scipy.signal import savgol_filter
     T = len(frames)
     grays = [cv2.cvtColor(f, cv2.COLOR_BGR2GRAY) for f in frames]
     H, W = grays[0].shape
+    start_f = max(0, min(int(start_f), end_f))
     out = {end_f: np.array([[1, 0, 0], [0, 1, 0]], dtype=np.float64)}
-    if end_f >= T - 1:
-        return out
 
     A_ref = np.array(tee_ref, dtype=np.float64)
     B_ref = np.array(hole_ref, dtype=np.float64)
@@ -191,40 +190,44 @@ def build_anchor_camera_track(frames, end_f, tee_ref, hole_ref):
         pe = cv2.goodFeaturesToTrack(grays[end_f], maxCorners=15, qualityLevel=0.01, minDistance=8, mask=mm)
         if pe is not None:
             pts_list.append(pe)
+    if not pts_list:
+        return {f: out[end_f].copy() for f in range(start_f, T)}
     p0 = np.vstack(pts_list).astype(np.float32)
     n_anchor_pts = sum(len(p) for p in pts_list[1:])
     n_total = len(p0)
     anchor_start = n_total - n_anchor_pts
 
-    p_prev = p0.copy()
-    p_anc = np.array([[A_ref], [B_ref]], dtype=np.float32)
     lk_rig = dict(winSize=(35, 35), maxLevel=5, criteria=(cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 50, 0.005))
-    lk_anc = dict(winSize=(45, 45), maxLevel=5, criteria=(cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 60, 0.001))
+    raw_M = {end_f: np.eye(2, 3, dtype=np.float64)}
 
-    M_acc = np.eye(2, 3, dtype=np.float64)
-    alive = np.ones(n_total, dtype=bool)
-    raw_M = {end_f: M_acc.copy()}
+    def track_direction(f_begin, f_end, step):
+        p_prev = p0.copy()
+        alive = np.ones(n_total, dtype=bool)
+        M_acc = np.eye(2, 3, dtype=np.float64)
+        rng = range(end_f + 1, T) if step > 0 else range(end_f - 1, start_f - 1, -1)
+        for f in rng:
+            g_src, g_dst = (grays[f - 1], grays[f]) if step > 0 else (grays[f + 1], grays[f])
+            p_next, st, _ = cv2.calcOpticalFlowPyrLK(g_src, g_dst, p_prev, None, **lk_rig)
+            p_back, st2, _ = cv2.calcOpticalFlowPyrLK(g_dst, g_src, p_next, None, **lk_rig)
+            fb = np.linalg.norm((p_prev - p_back).reshape(-1, 2), axis=1)
+            in_b = (p_next[:, 0, 0] > 15) & (p_next[:, 0, 0] < W - 15) & (p_next[:, 0, 1] > 15) & (p_next[:, 0, 1] < H - 15)
+            ok = alive & (st.ravel() == 1) & (st2.ravel() == 1) & (fb < 0.5) & in_b
+            if ok.sum() >= 6:
+                rep = np.where(np.arange(n_total) >= anchor_start, 3, 1)
+                idx_rep = np.repeat(ok, rep)
+                sp = np.repeat(p_prev.reshape(-1, 2), rep, axis=0)[idx_rep]
+                dp = np.repeat(p_next.reshape(-1, 2), rep, axis=0)[idx_rep]
+                M_step, _ = cv2.estimateAffinePartial2D(sp, dp, method=cv2.LMEDS)
+                if M_step is not None:
+                    M_acc = (M_step.astype(np.float64) @ np.vstack([M_acc, [0, 0, 1]]))[:2]
+            p_prev = p_next
+            alive = ok
+            raw_M[f] = M_acc.copy()
 
-    for f in range(end_f + 1, T):
-        prev_g, cur_g = grays[f - 1], grays[f]
-        p_next, st, _ = cv2.calcOpticalFlowPyrLK(prev_g, cur_g, p_prev, None, **lk_rig)
-        p_back, st2, _ = cv2.calcOpticalFlowPyrLK(cur_g, prev_g, p_next, None, **lk_rig)
-        fb = np.linalg.norm((p_prev - p_back).reshape(-1, 2), axis=1)
-        in_b = (p_next[:, 0, 0] > 15) & (p_next[:, 0, 0] < W - 15) & (p_next[:, 0, 1] > 15) & (p_next[:, 0, 1] < H - 15)
-        ok = alive & (st.ravel() == 1) & (st2.ravel() == 1) & (fb < 0.5) & in_b
-
-        if ok.sum() >= 6:
-            rep = np.where(np.arange(n_total) >= anchor_start, 3, 1)
-            idx_rep = np.repeat(ok, rep)
-            sp = np.repeat(p_prev.reshape(-1, 2), rep, axis=0)[idx_rep]
-            dp = np.repeat(p_next.reshape(-1, 2), rep, axis=0)[idx_rep]
-            M_step, _ = cv2.estimateAffinePartial2D(sp, dp, method=cv2.LMEDS)
-            if M_step is not None:
-                M_acc = (M_step.astype(np.float64) @ np.vstack([M_acc, [0, 0, 1]]))[:2]
-
-        p_prev = p_next
-        alive = ok
-        raw_M[f] = M_acc.copy()
+    if end_f < T - 1:
+        track_direction(end_f + 1, T - 1, +1)
+    if end_f > start_f:
+        track_direction(end_f - 1, start_f, -1)
 
     # 2. 17帧三次 Savitzky-Golay 低通：平滑 log(scale)、旋转与参考点映射位置
     fs = sorted(raw_M.keys())
@@ -247,7 +250,7 @@ def build_anchor_camera_track(frames, end_f, tee_ref, hole_ref):
         out[f] = np.hstack([M, t[:, None]])
     return out
 
-def render_flight_roi(frame_shape, geom, global_alpha=1.0, blur_sigma=1.6, margin=32):
+def render_flight_roi(frame_shape, geom, global_alpha=1.0, blur_sigma=1.2, margin=32):
     """ROI 内渲染飞行蓝线（正常 alpha 混合）"""
     H, W = frame_shape[:2]
     left, right, col, alpha = geom
@@ -258,26 +261,32 @@ def render_flight_roi(frame_shape, geom, global_alpha=1.0, blur_sigma=1.6, margi
     L, R = left - off, right - off
     h, w = y1 - y0, x1 - x0
 
-    acc_a = np.zeros((h, w), dtype=np.float32)
-    acc_rgb = np.zeros((h, w, 3), dtype=np.float32)
+    # 4x supersampled rasterization: sub-pixel vertex precision + zero segment seams
+    SS = 4
+    hi_a = np.zeros((h * SS, w * SS), dtype=np.float32)
+    hi_rgb = np.zeros((h * SS, w * SS, 3), dtype=np.float32)
     for i in range(len(L) - 1):
-        quad = np.array([L[i], L[i + 1], R[i + 1], R[i]], dtype=np.int32)
+        quad = np.round(np.array([L[i], L[i + 1], R[i + 1], R[i]]) * SS).astype(np.int32)
         a = float((alpha[i] + alpha[i + 1]) * 0.5)
         c = (col[i] + col[i + 1]) * 0.5
-        cv2.fillConvexPoly(acc_a, quad, a, lineType=cv2.LINE_AA)
-        cv2.fillConvexPoly(acc_rgb, quad, (float(c[0]), float(c[1]), float(c[2])), lineType=cv2.LINE_AA)
+        cv2.fillConvexPoly(hi_a, quad, a, lineType=cv2.LINE_AA)
+        # LINE_8 at 4x scale shares exact integer vertices -> no AA black seams between segments
+        cv2.fillConvexPoly(hi_rgb, quad, (float(c[0]), float(c[1]), float(c[2])), lineType=cv2.LINE_8)
 
-    k = int(blur_sigma * 4) | 1
-    acc_a = cv2.GaussianBlur(acc_a, (k, k), blur_sigma)
-    acc_rgb = cv2.GaussianBlur(acc_rgb, (k, k), blur_sigma)
+    acc_a = cv2.resize(hi_a, (w, h), interpolation=cv2.INTER_AREA)
+    acc_rgb = cv2.resize(hi_rgb, (w, h), interpolation=cv2.INTER_AREA)
+    if blur_sigma > 0:
+        k = int(blur_sigma * 4) | 1
+        acc_a = cv2.GaussianBlur(acc_a, (k, k), blur_sigma)
+        acc_rgb = cv2.GaussianBlur(acc_rgb, (k, k), blur_sigma)
     glow = cv2.GaussianBlur(acc_a, (0, 0), blur_sigma * 4.5) * 0.20
     out_a = np.clip(acc_a + glow * (1 - acc_a), 0, 1) * global_alpha
     gm = np.clip(glow / (out_a + 1e-6), 0, 1)[..., None]
     out_rgb = acc_rgb * (1 - gm) + (C_MID * 0.85 + C_TIP * 0.15) * gm
     return x0, y0, out_rgb, out_a
 
-def render_shadow_roi(frame_shape, gnd_left, gnd_right, gnd_alpha, blur_sigma=0.9, margin=24):
-    """ROI 内渲染地面投影线（锐利边缘 + 冷蓝正片叠底，保留草皮纹理）"""
+def render_shadow_roi(frame_shape, gnd_left, gnd_right, gnd_alpha, blur_sigma=0.7, margin=24):
+    """ROI 内渲染地面投影线（4x 超采样亚像素边缘 + 冷蓝正片叠底，保留草皮纹理）"""
     H, W = frame_shape[:2]
     all_pts = np.vstack([gnd_left, gnd_right])
     x0, x1 = max(0, int(all_pts[:, 0].min()) - margin), min(W, int(all_pts[:, 0].max()) + margin + 1)
@@ -286,10 +295,12 @@ def render_shadow_roi(frame_shape, gnd_left, gnd_right, gnd_alpha, blur_sigma=0.
     L, R = gnd_left - off, gnd_right - off
     h, w = y1 - y0, x1 - x0
 
-    mask = np.zeros((h, w), dtype=np.float32)
+    SS = 4
+    hi = np.zeros((h * SS, w * SS), dtype=np.float32)
     for i in range(len(L) - 1):
-        quad = np.array([L[i], L[i + 1], R[i + 1], R[i]], dtype=np.int32)
-        cv2.fillConvexPoly(mask, quad, float((gnd_alpha[i] + gnd_alpha[i + 1]) * 0.5), lineType=cv2.LINE_AA)
+        quad = np.round(np.array([L[i], L[i + 1], R[i + 1], R[i]]) * SS).astype(np.int32)
+        cv2.fillConvexPoly(hi, quad, float((gnd_alpha[i] + gnd_alpha[i + 1]) * 0.5), lineType=cv2.LINE_AA)
+    mask = cv2.resize(hi, (w, h), interpolation=cv2.INTER_AREA)
     if blur_sigma > 0:
         k = int(blur_sigma * 4) | 1
         mask = cv2.GaussianBlur(mask, (k, k), blur_sigma)
@@ -331,62 +342,94 @@ def main():
     ap.add_argument("--horizon-y", type=float, default=None, help="手动指定地平线 y 坐标（用于地面投影）")
     ap.add_argument("--no-shadow", action="store_true", help="关闭地面投影")
     ap.add_argument("--alpha-mov", action="store_true", help="同时输出 ProRes4444 透明 MOV")
+    ap.add_argument("--color-mode", default="auto", choices=["auto", "hlg-to-rec709", "sdr"],
+                    help="auto: 自动检测 HLG/BT.2020 并转换为 Rec.709 SDR；sdr: 原样直通")
+    ap.add_argument("--lock-mode", default="full", choices=["full", "landing"],
+                    help="full: 从击球帧起全时段世界锁定（消除飞行段水平游动）；landing: 仅落地后锁定（旧版行为）")
     args = ap.parse_args()
+
+    import sys
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import color_pipeline as cp
 
     out_dir = Path(args.out)
     out_dir.mkdir(parents=True, exist_ok=True)
     tr = json.loads(Path(args.trace).read_text())
     W, H = tr["width"], tr["height"]
-    fps = 30.0 if abs(tr["fps"] - 30.0) < 0.05 else tr["fps"]
     imp_f = tr["impact_frame"]
     end_f = tr["end_frame"]
     tee_xy = np.array(list(map(float, args.tee.split(","))) if args.tee else tr["tee_xy"], dtype=np.float64)
     hole_xy = np.array(list(map(float, args.hole.split(","))) if args.hole else tr["landing_xy"], dtype=np.float64)
-    # 首尾精确钉扎：起点=球位；画面内落地终点=洞杯，过顶出画则自然延伸出顶边
-    raw_path = np.asarray(tr["uniform_path"], dtype=np.float64)
+
+    # 0. 色彩管理解码（HLG/BT.2020 -> Rec.709 SDR，或 SDR 直通）
+    frames, fps, color_used = cp.load_frames(args.video, args.color_mode)
+    T = len(frames)
+    W, H = frames[0].shape[1], frames[0].shape[0]
+    print(f"色彩管线: {color_used} | {W}x{H} @ {fps:.3f}fps ({T} 帧)")
+
+    # 1. 双向刚性物体世界锁定（参考系 = end_f）
+    lock_start = imp_f if args.lock_mode == "full" else end_f
+    cam_track = build_anchor_camera_track(frames, end_f, tee_xy, hole_xy, start_f=lock_start)
+
+    # 2. 将逐帧轨迹统一变换到 end_f 参考系（消除飞行段镜头平移/缩放造成的相对滑动）
+    pts_in = tr.get("points", [])
+    if args.lock_mode == "full" and len(pts_in) > 10:
+        xy_in = np.array([[p["x"], p["y"]] for p in pts_in], dtype=np.float64)
+        fs_in = np.array([int(p["frame"]) for p in pts_in], dtype=int)
+        xy_ref = np.empty_like(xy_in)
+        for i, f in enumerate(fs_in):
+            Mf = cam_track.get(int(f))
+            if Mf is not None and f != end_f:
+                Minv = cv2.invertAffineTransform(Mf)
+                xy_ref[i] = Minv[:, :2] @ xy_in[i] + Minv[:, 2]
+            else:
+                xy_ref[i] = xy_in[i]
+        seg = np.linalg.norm(np.diff(xy_ref, axis=0), axis=1)
+        cum = np.concatenate([[0.0], np.cumsum(seg)])
+        tot = float(cum[-1])
+        uu = np.linspace(0.0, 1.0, 480)
+        raw_path = np.stack([np.interp(uu * tot, cum, xy_ref[:, 0]),
+                             np.interp(uu * tot, cum, xy_ref[:, 1])], axis=1)
+        frame_tips = [{"frame": int(f), "u": round(float(s_arc / max(tot, 1e-9)), 5)}
+                      for f, s_arc in zip(fs_in, cum)]
+    else:
+        raw_path = np.asarray(tr["uniform_path"], dtype=np.float64)
+        frame_tips = tr["frame_tips"]
+
     exited_top = bool(raw_path[-1, 1] < H * 0.08)
-    path_pts = pin_path_endpoints(tr["uniform_path"], tee_xy, hole_xy, exited_top=exited_top, w_base=args.w_base)
-    tip_map = {d["frame"]: d["u"] for d in tr["frame_tips"]}
+    path_pts = pin_path_endpoints(raw_path, tee_xy, hole_xy, exited_top=exited_top, w_base=args.w_base)
+    tip_map = {d["frame"]: d["u"] for d in frame_tips}
     apex_u = float(np.argmin(path_pts[:, 1]) / (len(path_pts) - 1))
 
-    cap = cv2.VideoCapture(args.video)
-    frames = []
-    while True:
-        ok, fr = cap.read()
-        if not ok:
-            break
-        frames.append(fr)
-    T = len(frames)
-
-    # 1. 地面投影轨迹（起点=球位，终点=球洞触地点，与飞行路径 1:1 同索引）
+    # 3. 地面投影轨迹（起点=球位，终点=球洞触地点，与飞行路径 1:1 同索引）
     gnd_path, y_h = compute_ground_projection(path_pts, apex_u, tee_xy, hole_xy, W, H, args.horizon_y, exited_top=exited_top)
-    print(f"模式={'过顶出画' if exited_top else '画面内落地'} | 地面投影: 起点={gnd_path[0].round(1)}，末端={gnd_path[-1].round(1)}，地平线 y={y_h:.1f}")
-
-    # 2. 双锚点世界锁定：起点=球座参照物 A，落点=球洞旗杆触地点 B
-    cam_track = build_anchor_camera_track(frames, end_f, tee_xy, hole_xy) if end_f < T - 1 else {}
+    print(f"模式={'过顶出画' if exited_top else '画面内落地'} | 锁定={args.lock_mode}(F{lock_start}起) | "
+          f"地面投影: 起点={gnd_path[0].round(1)}，末端={gnd_path[-1].round(1)}，地平线 y={y_h:.1f}")
 
     # 导出 Remotion 配套 props
     rem_props = {
         "uniformPath": path_pts.tolist(),
-        "frameTips": tr["frame_tips"],
+        "frameTips": frame_tips,
         "groundPath": [[round(float(x), 2), round(float(y), 2)] for x, y in gnd_path],
-        "frameGrounds": [{"frame": d["frame"], "s": d["u"]} for d in tr["frame_tips"]],
+        "frameGrounds": [{"frame": d["frame"], "s": d["u"]} for d in frame_tips],
         "cameraMatrices": [
             {"frame": int(f), "matrix": [round(float(v), 7) for v in (
                 cam_track[f][0, 0], cam_track[f][1, 0],
                 cam_track[f][0, 1], cam_track[f][1, 1],
                 cam_track[f][0, 2], cam_track[f][1, 2],
             )]}
-            for f in sorted(cam_track.keys()) if f > end_f
+            for f in sorted(cam_track.keys()) if f >= lock_start and f != end_f
         ],
         "sourceWidth": W, "sourceHeight": H,
         "impactFrame": imp_f, "endFrame": end_f, "startFrame": 0,
+        "referenceFrame": end_f, "lockStartFrame": lock_start, "lockMode": args.lock_mode,
+        "colorMode": color_used, "shotShape": tr.get("shot_shape"),
         "holdFrames": args.hold_frames, "fadeFrames": args.fade_frames,
         "wBase": args.w_base,
     }
     (out_dir / "remotion_props.json").write_text(json.dumps(rem_props, ensure_ascii=False, indent=2))
 
-    # 3. 预生成整条地面投影的丝带几何（随 u_tip 同步揭示）
+    # 4. 预生成整条地面投影的丝带几何（随 u_tip 同步揭示）
     gnd_N = len(gnd_path)
     gnd_u_all = np.linspace(0, 1, gnd_N)
     gnd_tang = np.gradient(gnd_path, axis=0)
@@ -395,137 +438,136 @@ def main():
     gnd_w = args.w_base * 0.80 * (1.0 - 0.70 * gnd_u_all)
     gnd_alpha_full = 0.62 * (1.0 - 0.68 * gnd_u_all)  # 随距离逐渐淡化：球座 0.62 -> 远端洞杯 0.20
 
-    tmp_video = out_dir / "_tracer_silent.mp4"
-    vw = cv2.VideoWriter(str(tmp_video), cv2.VideoWriter_fourcc(*"avc1"), fps, (W, H))
-    alpha_frames_dir = out_dir / "alpha_png"
-    if args.alpha_mov:
-        alpha_frames_dir.mkdir(exist_ok=True)
-
-    still_frames = {imp_f + 20: "still_climb.png", end_f - 30: "still_descent.png", end_f: "still_landing.png", min(T - 1, end_f + 55): "still_zoom_hold.png"}
-
-    for f in range(T):
-        fr = frames[f]
-        if f < imp_f:
-            vw.write(fr)
-            if args.alpha_mov:
-                cv2.imwrite(str(alpha_frames_dir / f"{f:05d}.png"), np.zeros((H, W, 4), dtype=np.uint8))
-            continue
-
-        # 淡入（3帧 smoothstep，避免出杆瞬间闪现） + 余弦减淡（Dissolve，两端速度连续无闪动）
-        fade_in = float(smoothstep(0.0, 3.0, f - imp_f))
-        if f <= end_f:
-            u_tip = tip_map.get(f, tip_map.get(f - 1, 1.0))
-            g_alpha = fade_in
-        else:
-            u_tip = 1.0
-            dt = f - end_f
-            if dt <= args.hold_frames:
-                g_alpha = 1.0
-            else:
-                t_out = min(1.0, (dt - args.hold_frames) / max(1, args.fade_frames))
-                g_alpha = 0.5 * (1.0 + float(np.cos(np.pi * t_out)))
-
-        if g_alpha <= 0.002:
-            vw.write(fr)
-            if args.alpha_mov:
-                cv2.imwrite(str(alpha_frames_dir / f"{f:05d}.png"), np.zeros((H, W, 4), dtype=np.uint8))
-            continue
-
-        # cam_track[f] 为 ref->cur 2x3 相似变换矩阵（起点锚定球座参照物）
-        M_fwd = cam_track[f] if (f > end_f and f in cam_track) else None
-
-        def warp_full(arr, x0, y0, channels):
-            full = np.zeros((H, W) + ((channels,) if channels > 1 else ()), dtype=np.float32)
-            hh, ww = arr.shape[:2]
-            full[y0:y0 + hh, x0:x0 + ww] = arr
-            return cv2.warpAffine(full, M_fwd.astype(np.float32), (W, H), flags=cv2.INTER_LINEAR)
-
-        def composite_full(rgb, a):
-            nonlocal fr
-            af = a[..., None].astype(np.float32)
-            base = fr[:, :, ::-1].astype(np.float32)
-            fr = (rgb * af + base * (1 - af))[:, :, ::-1].astype(np.uint8)
-
-        # A. 地面投影（与飞行线共用 u_tip，1:1 零延迟同步生长）
-        sh_full = None
-        if not args.no_shadow and u_tip > 0.003:
-            gnd_reveal = float(np.clip(u_tip, 0.0, 1.0))
-            idx_g = max(2, min(gnd_N, int(np.searchsorted(gnd_u_all, gnd_reveal)) + 1))
-            gw = gnd_w[:idx_g].copy()
-            ga = gnd_alpha_full[:idx_g].copy()
-            tz = 0.10 * max(gnd_reveal, 0.05)
-            dist_tip = np.maximum(0.0, gnd_reveal - gnd_u_all[:idx_g])
-            tip_f = np.sqrt(np.clip(1.0 - np.power(1.0 - np.minimum(1.0, dist_tip / tz), 2.0), 0.0, 1.0))
-            base_f = smoothstep(0.0, 0.025 * max(gnd_reveal, 0.05), gnd_u_all[:idx_g])
-            gw = np.maximum(gw * tip_f * base_f, 1.2)
-            ga *= smoothstep(0.0, 0.02, gnd_u_all[:idx_g] / max(gnd_reveal, 1e-6))
-            gL = gnd_path[:idx_g] + gnd_nrm[:idx_g] * (gw * 0.5)[:, None]
-            gR = gnd_path[:idx_g] - gnd_nrm[:idx_g] * (gw * 0.5)[:, None]
-            sh = render_shadow_roi((H, W), gL, gR, ga)
-            if sh is not None:
-                sx0, sy0, sa = sh
-                if M_fwd is not None:
-                    sh_full = warp_full(sa, sx0, sy0, 1)
-                else:
-                    fr = composite_shadow(fr.copy(), sh)
-
-        # B. 飞行追踪蓝线
-        geom = build_ribbon(path_pts, u_tip, args.w_base)
-        ov_rgb_full, ov_a_full = None, None
-        if geom is not None:
-            ov = render_flight_roi((H, W), geom, global_alpha=g_alpha)
-            x0, y0, ov_rgb, ov_a = ov
-            if M_fwd is not None:
-                ov_rgb_full = warp_full(ov_rgb, x0, y0, 3)
-                ov_a_full = warp_full(ov_a, x0, y0, 1)
-            else:
-                ov_rgb_full = np.zeros((H, W, 3), dtype=np.float32)
-                ov_a_full = np.zeros((H, W), dtype=np.float32)
-                hh, ww = ov_a.shape
-                ov_rgb_full[y0:y0 + hh, x0:x0 + ww] = ov_rgb
-                ov_a_full[y0:y0 + hh, x0:x0 + ww] = ov_a
-
-        if sh_full is not None:
-            fr = composite_shadow(fr.copy(), (0, 0, sh_full))
-        if ov_rgb_full is not None:
-            composite_full(ov_rgb_full, ov_a_full)
-        out_fr = fr
-
-        vw.write(out_fr)
-        if f in still_frames:
-            cv2.imwrite(str(out_dir / still_frames[f]), out_fr)
-        if args.alpha_mov:
-            a_flight = ov_a_full if ov_a_full is not None else np.zeros((H, W), dtype=np.float32)
-            rgb_flight = ov_rgb_full if ov_rgb_full is not None else np.zeros((H, W, 3), dtype=np.float32)
-            a_sh = sh_full if sh_full is not None else np.zeros((H, W), dtype=np.float32)
-            # 合成飞行线与地面暗影到同一 RGBA 层
-            a_out = a_flight + a_sh * (1.0 - a_flight)
-            sh_rgb = SHADOW_TINT[None, None, :] * 255.0
-            premul = rgb_flight * a_flight[..., None] + sh_rgb * (a_sh * (1.0 - a_flight))[..., None]
-            rgb_out = premul / np.maximum(a_out[..., None], 1e-5)
-            rgba = np.dstack([np.clip(rgb_out[:, :, ::-1], 0, 255), np.clip(a_out * 255.0, 0, 255)]).astype(np.uint8)
-            cv2.imwrite(str(alpha_frames_dir / f"{f:05d}.png"), rgba)
-
-    vw.release()
-    cap.release()
-
+    # 5. 单 pass 编码器（raw BGR -> Rec.709 H.264；raw RGBA -> Rec.709 ProRes4444）
     final_mp4 = out_dir / "tracer_final.mp4"
-    subprocess.run([
-        "ffmpeg", "-y", "-v", "error", "-i", str(tmp_video), "-i", args.video,
-        "-map", "0:v:0", "-map", "1:a:0?", "-vf", f"setpts=N/({fps}*TB)", "-r", str(fps),
-        "-c:v", "libx264", "-preset", "slow", "-crf", "16",
-        "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", str(final_mp4)
-    ], check=True)
-    tmp_video.unlink(missing_ok=True)
-    print("成片:", final_mp4)
+    enc_cmd = (["ffmpeg", "-y", "-v", "error"]
+               + cp.x264_rec709_args(W, H, fps)
+               + ["-i", str(args.video), "-map", "0:v:0", "-map", "1:a:0?"]
+               + cp.x264_rec709_output_args(fps)
+               + ["-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", str(final_mp4)])
+    enc = subprocess.Popen(enc_cmd, stdin=subprocess.PIPE)
 
+    mov_out = out_dir / "tracer_overlay_prores4444.mov"
+    enc_a = None
     if args.alpha_mov:
-        mov_out = out_dir / "tracer_overlay_prores4444.mov"
-        subprocess.run([
-            "ffmpeg", "-y", "-v", "error", "-framerate", str(fps), "-i", str(alpha_frames_dir / "%05d.png"),
-            "-vf", f"setpts=N/({fps}*TB)", "-r", str(fps),
-            "-c:v", "prores_ks", "-profile:v", "4444", "-pix_fmt", "yuva444p10le", str(mov_out)
-        ], check=True)
+        acmd = (["ffmpeg", "-y", "-v", "error",
+                 "-f", "rawvideo", "-pix_fmt", "rgba", "-s", f"{W}x{H}", "-r", str(fps), "-i", "-"]
+                + cp.prores_rec709_output_args(fps) + [str(mov_out)])
+        enc_a = subprocess.Popen(acmd, stdin=subprocess.PIPE)
+
+    still_frames = {imp_f + 20: "still_climb.png", max(imp_f, end_f - 30): "still_descent.png",
+                    end_f: "still_landing.png", min(T - 1, end_f + 55): "still_zoom_hold.png"}
+
+    try:
+        for f in range(T):
+            fr = frames[f]
+            write_alpha = None
+            if f >= imp_f:
+                fade_in = float(smoothstep(0.0, 3.0, f - imp_f))
+                if f <= end_f:
+                    u_tip = tip_map.get(f, tip_map.get(f - 1, 1.0))
+                    g_alpha = fade_in
+                else:
+                    u_tip = 1.0
+                    dt = f - end_f
+                    if dt <= args.hold_frames:
+                        g_alpha = 1.0
+                    else:
+                        t_out = min(1.0, (dt - args.hold_frames) / max(1, args.fade_frames))
+                        g_alpha = 0.5 * (1.0 + float(np.cos(np.pi * t_out)))
+
+                if g_alpha > 0.002:
+                    # 全时段世界锁定：将 end_f 参考系下的叠加层 warp 到当前帧 f
+                    M_fwd = cam_track.get(f) if (f != end_f and f in cam_track) else None
+
+                    def warp_full(arr, x0, y0, channels):
+                        full = np.zeros((H, W) + ((channels,) if channels > 1 else ()), dtype=np.float32)
+                        hh, ww = arr.shape[:2]
+                        full[y0:y0 + hh, x0:x0 + ww] = arr
+                        return cv2.warpAffine(full, M_fwd.astype(np.float32), (W, H), flags=cv2.INTER_LINEAR)
+
+                    def composite_full(rgb, a):
+                        nonlocal fr
+                        af = a[..., None].astype(np.float32)
+                        base = fr[:, :, ::-1].astype(np.float32)
+                        fr = (rgb * af + base * (1 - af))[:, :, ::-1].astype(np.uint8)
+
+                    # A. 地面投影（与飞行线共用 u_tip，1:1 零延迟同步生长，同步淡入淡出）
+                    sh_full = None
+                    if not args.no_shadow and u_tip > 0.003:
+                        gnd_reveal = float(np.clip(u_tip, 0.0, 1.0))
+                        idx_g = max(2, min(gnd_N, int(np.searchsorted(gnd_u_all, gnd_reveal)) + 1))
+                        gw = gnd_w[:idx_g].copy()
+                        ga = gnd_alpha_full[:idx_g].copy()
+                        tz = 0.10 * max(gnd_reveal, 0.05)
+                        dist_tip = np.maximum(0.0, gnd_reveal - gnd_u_all[:idx_g])
+                        tip_f = np.sqrt(np.clip(1.0 - np.power(1.0 - np.minimum(1.0, dist_tip / tz), 2.0), 0.0, 1.0))
+                        base_f = smoothstep(0.0, 0.025 * max(gnd_reveal, 0.05), gnd_u_all[:idx_g])
+                        gw = np.maximum(gw * tip_f * base_f, 1.2)
+                        ga *= smoothstep(0.0, 0.02, gnd_u_all[:idx_g] / max(gnd_reveal, 1e-6)) * g_alpha
+                        gL = gnd_path[:idx_g] + gnd_nrm[:idx_g] * (gw * 0.5)[:, None]
+                        gR = gnd_path[:idx_g] - gnd_nrm[:idx_g] * (gw * 0.5)[:, None]
+                        sh = render_shadow_roi((H, W), gL, gR, ga)
+                        if sh is not None:
+                            sx0, sy0, sa = sh
+                            if M_fwd is not None:
+                                sh_full = warp_full(sa, sx0, sy0, 1)
+                            else:
+                                fr = composite_shadow(fr.copy(), sh)
+
+                    # B. 飞行追踪蓝线
+                    geom = build_ribbon(path_pts, u_tip, args.w_base)
+                    ov_rgb_full, ov_a_full = None, None
+                    if geom is not None:
+                        ov = render_flight_roi((H, W), geom, global_alpha=g_alpha)
+                        x0, y0, ov_rgb, ov_a = ov
+                        if M_fwd is not None:
+                            ov_rgb_full = warp_full(ov_rgb, x0, y0, 3)
+                            ov_a_full = warp_full(ov_a, x0, y0, 1)
+                        else:
+                            ov_rgb_full = np.zeros((H, W, 3), dtype=np.float32)
+                            ov_a_full = np.zeros((H, W), dtype=np.float32)
+                            hh, ww = ov_a.shape
+                            ov_rgb_full[y0:y0 + hh, x0:x0 + ww] = ov_rgb
+                            ov_a_full[y0:y0 + hh, x0:x0 + ww] = ov_a
+
+                    if sh_full is not None:
+                        fr = composite_shadow(fr.copy(), (0, 0, sh_full))
+                    if ov_rgb_full is not None:
+                        composite_full(ov_rgb_full, ov_a_full)
+
+                    if enc_a is not None:
+                        a_flight = ov_a_full if ov_a_full is not None else np.zeros((H, W), dtype=np.float32)
+                        rgb_flight = ov_rgb_full if ov_rgb_full is not None else np.zeros((H, W, 3), dtype=np.float32)
+                        a_sh = sh_full if sh_full is not None else np.zeros((H, W), dtype=np.float32)
+                        a_out = a_flight + a_sh * (1.0 - a_flight)
+                        sh_rgb = SHADOW_TINT[None, None, :] * 255.0
+                        premul = rgb_flight * a_flight[..., None] + sh_rgb * (a_sh * (1.0 - a_flight))[..., None]
+                        rgb_out = premul / np.maximum(a_out[..., None], 1e-5)
+                        write_alpha = np.dstack([np.clip(rgb_out[:, :, ::-1], 0, 255),
+                                                 np.clip(a_out * 255.0, 0, 255)]).astype(np.uint8)
+
+            out_fr = fr
+            enc.stdin.write(out_fr.tobytes())
+            if f in still_frames:
+                cv2.imwrite(str(out_dir / still_frames[f]), out_fr)
+            if enc_a is not None:
+                if write_alpha is None:
+                    write_alpha = np.zeros((H, W, 4), dtype=np.uint8)
+                enc_a.stdin.write(write_alpha.tobytes())
+    finally:
+        enc.stdin.close()
+        ret_v = enc.wait()
+        if enc_a is not None:
+            enc_a.stdin.close()
+            ret_a = enc_a.wait()
+
+    if ret_v != 0:
+        raise RuntimeError(f"ffmpeg H.264 encode failed (exit {ret_v})")
+    print("成片:", final_mp4)
+    if enc_a is not None:
+        if ret_a != 0:
+            raise RuntimeError(f"ffmpeg ProRes encode failed (exit {ret_a})")
         print("透明叠加层:", mov_out)
 
 if __name__ == "__main__":

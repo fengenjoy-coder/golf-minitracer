@@ -37,6 +37,29 @@
           "u": { "type": "number", "minimum": 0, "maximum": 1 }
         }
       }
+    },
+    "points": {
+      "type": "array",
+      "description": "逐帧球心/弹道位置（供全时段世界锁定重投影）",
+      "items": {
+        "type": "object",
+        "required": ["frame", "x", "y"],
+        "properties": {
+          "frame": { "type": "integer", "minimum": 0 },
+          "x": { "type": "number" },
+          "y": { "type": "number" }
+        }
+      }
+    },
+    "shot_shape": {
+      "type": "string",
+      "enum": ["draw", "fade", "hook", "slice"],
+      "description": "shot_shape.py 拟合出的四种 canonical 弹道（仅 --shot-shape auto 模式输出）"
+    },
+    "fit_rms_px": {
+      "type": "number",
+      "minimum": 0,
+      "description": "3D 弹道拟合在实测球心上的 RMS 像素误差"
     }
   }
 }

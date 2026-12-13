@@ -29,18 +29,24 @@ def load_video(src):
     return frames, fps
 
 def detect_impact_audio(src, fps):
-    with tempfile.NamedTemporaryFile(suffix=".wav") as tf:
-        subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", src, "-ac", "1", "-ar", "16000", tf.name], check=True)
-        with wave.open(tf.name) as w:
-            sr = w.getframerate()
-            pcm = np.frombuffer(w.readframes(w.getnframes()), dtype=np.int16).astype(np.float32) / 32768.0
-    win = int(sr * 0.005)
-    n = len(pcm) // win
-    rms = np.sqrt((pcm[:n * win].reshape(n, win) ** 2).mean(axis=1))
-    lo, hi = int(1.0 / 0.005), min(len(rms) - 1, int((len(pcm) / sr - 1.0) / 0.005))
-    peak = lo + int(np.argmax(rms[lo:hi]))
-    t_audio = peak * 0.005
-    return int(np.floor(t_audio * fps)), t_audio
+    try:
+        with tempfile.NamedTemporaryFile(suffix=".wav") as tf:
+            subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", src, "-ac", "1", "-ar", "16000", tf.name], check=True)
+            with wave.open(tf.name) as w:
+                sr = w.getframerate()
+                pcm = np.frombuffer(w.readframes(w.getnframes()), dtype=np.int16).astype(np.float32) / 32768.0
+        if len(pcm) < sr * 2:
+            raise ValueError("音频过短")
+        win = int(sr * 0.005)
+        n = len(pcm) // win
+        rms = np.sqrt((pcm[:n * win].reshape(n, win) ** 2).mean(axis=1))
+        lo, hi = int(1.0 / 0.005), min(len(rms) - 1, int((len(pcm) / sr - 1.0) / 0.005))
+        peak = lo + int(np.argmax(rms[lo:hi]))
+        t_audio = peak * 0.005
+        return int(np.floor(t_audio * fps)), t_audio
+    except Exception:
+        # 无音轨或音频解析失败时回退到 2 秒处（可手动 --impact-frame 覆盖）
+        return int(round(2.0 * fps)), 2.0
 
 def to_whiteness(frame_bgr):
     """白色度 = min(B,G,R)：白球三通道均高，黄绿草地 B 低，抗阳光草皮隐身"""

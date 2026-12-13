@@ -10,13 +10,19 @@ export interface BallTraceProps {
   frameTips: { frame: number; u: number }[];
   groundPath?: [number, number][];
   frameGrounds?: { frame: number; s: number }[];
-  /** 落地后镜头仿射矩阵 [a,b,c,d,e,f]（SVG matrix 顺序，ref->cur），用于 zoom/pan 世界锁定 */
+  /** 镜头仿射矩阵 [a,b,c,d,e,f]（SVG matrix 顺序，ref->cur），用于 zoom/pan 世界锁定 */
   cameraMatrices?: { frame: number; matrix: [number, number, number, number, number, number] }[];
   sourceWidth: number;
   sourceHeight: number;
   impactFrame: number;
   endFrame: number;
   startFrame?: number;
+  /** full: 从 lockStartFrame 起全时段世界锁定；landing: 仅落地后锁定 */
+  lockMode?: "full" | "landing";
+  lockStartFrame?: number;
+  referenceFrame?: number;
+  colorMode?: string;
+  shotShape?: "draw" | "fade" | "hook" | "slice" | null;
   holdFrames?: number;
   fadeFrames?: number;
   wBase?: number;
@@ -51,6 +57,24 @@ function sampleSeries<T extends { frame: number }>(arr: T[], f: number, key: key
     }
   }
   return arr[arr.length - 1][key] as number;
+}
+
+type CamMatrix = [number, number, number, number, number, number];
+
+function sampleCameraMatrix(arr: { frame: number; matrix: CamMatrix }[], f: number): CamMatrix | null {
+  if (!arr.length) return null;
+  if (f <= arr[0].frame) return arr[0].matrix;
+  const last = arr[arr.length - 1];
+  if (f >= last.frame) return last.matrix;
+  for (let i = 1; i < arr.length; i++) {
+    if (arr[i].frame === f) return arr[i].matrix;
+    if (arr[i].frame > f) {
+      const p = arr[i - 1];
+      const t = (f - p.frame) / (arr[i].frame - p.frame + 1e-9);
+      return p.matrix.map((v, k) => lerp(v, arr[i].matrix[k], t)) as CamMatrix;
+    }
+  }
+  return last.matrix;
 }
 
 function buildTaperedStrips(
@@ -138,6 +162,8 @@ export const BallTrace: React.FC<BallTraceProps> = ({
   impactFrame,
   endFrame,
   startFrame = 0,
+  lockMode,
+  lockStartFrame,
   holdFrames = 65,
   fadeFrames = 24,
   wBase = 17.25,
@@ -172,12 +198,23 @@ export const BallTrace: React.FC<BallTraceProps> = ({
     return <AbsoluteFill style={{ background: "transparent" }} />;
   }
 
-  // 落地后镜头仿射锁定（SVG matrix 为 src->dst）
+  // 镜头仿射世界锁定（SVG matrix 为 src->dst）；旧契约（矩阵仅从 endFrame+1 开始）自动退化为落地后锁定
   let camTransform: string | undefined;
-  if (srcFrame > endFrame && cameraMatrices?.length) {
-    const m = cameraMatrices.find((c) => c.frame === srcFrame) ?? cameraMatrices[cameraMatrices.length - 1];
-    const [a, b, c, d, e, f] = m.matrix;
-    camTransform = `matrix(${a} ${b} ${c} ${d} ${e} ${f})`;
+  if (cameraMatrices?.length) {
+    const firstCamFrame = cameraMatrices[0].frame;
+    const lockFrom =
+      lockMode === "full"
+        ? (lockStartFrame ?? impactFrame)
+        : lockMode === "landing"
+          ? endFrame + 1
+          : Math.min(endFrame + 1, firstCamFrame);
+    if (srcFrame >= lockFrom) {
+      const m = sampleCameraMatrix(cameraMatrices, srcFrame);
+      if (m) {
+        const [a, b, c, d, e, f] = m;
+        camTransform = `matrix(${a.toFixed(6)} ${b.toFixed(6)} ${c.toFixed(6)} ${d.toFixed(6)} ${e.toFixed(6)} ${f.toFixed(6)})`;
+      }
+    }
   }
 
   // 1. 飞行蓝线：整体粗度 +50%，随距离逐渐变细且透明度 0.96 -> 0.40
