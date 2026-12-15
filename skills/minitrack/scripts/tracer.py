@@ -281,6 +281,54 @@ def pick(cap):
     cv.destroyAllWindows()
     return cfg
 
+def club_trail(frame, index, fps, cfg):
+    """Draw a time-limited tapered trail in original screen coordinates."""
+    if not cfg:return
+    keys=np.asarray(cfg['frames'],float)
+    life=max(1.,fps*cfg.get('duration',.21))
+    t=keys[:,0]
+    if index<=t[0] or index>=t[-1]+life:return
+    if len(t)<2 or np.any(np.diff(t)<=0):raise ValueError('杆头帧号须递增')
+    color=cfg.get('color','#FFAD27').lstrip('#')
+    tint=np.float32(list(bytes.fromhex(color)[::-1]))
+    q=np.linspace(max(t[0],index-life),min(t[-1],index),161)
+    k=np.clip(np.searchsorted(t,q)-1,0,len(t)-2)
+    dt=(t[k+1]-t[k])[:,None]
+    u=(q[:,None]-t[k,None])/dt
+    xy=keys[:,1:3]
+    slope=np.gradient(xy,t,axis=0)
+    pts=xy[k]+(xy[k+1]-xy[k])*u*u*(3-2*u)+dt*u*(1-u)*((1-u)*slope[k]-u*slope[k+1])
+    h,w=frame.shape[:2]
+    z=min(w,h)/982
+    pad=round(38*z)
+    x,y=np.maximum(0,np.floor(pts.min(0)-pad)).astype(int)
+    X,Y=np.minimum([w,h],np.ceil(pts.max(0)+pad)).astype(int)
+    if X<=x or Y<=y:return
+    roi=frame[y:Y,x:X]
+    pts-=[x,y]
+    power=np.clip(1-(index-q)/life,0,1)
+    length=np.linalg.norm(np.diff(pts,axis=0),axis=1).sum()
+    strength=min(1,length/(42*z))
+    if strength<.02:return
+    mask=np.zeros(roi.shape[:2],np.uint8)
+    points=np.rint(pts*16).astype(int)
+    for i in range(1,len(q)):
+        v=power[i]
+        cv.line(mask,points[i-1],points[i],round(255*v**.85),max(1,round(z*(1+9*v**.78))),cv.LINE_AA,4)
+    trail=mask.astype('float32')/255
+    def blend(col,v):
+        a=np.minimum(1,v*strength)[:,:,None]
+        roi[:]=roi*(1-a)+a*col
+    blend(tint,cv.GaussianBlur(trail,(0,0),9*z)*1.25)
+    blend(tint*.68,cv.GaussianBlur(trail,(0,0),2*z)*.74)
+    blend(tint,trail)
+    mask.fill(0)
+    for i in range(1,len(q)):
+        v=power[i]
+        cv.line(mask,points[i-1],points[i],round(255*v**1.6),max(1,round(z*3.8*v)),cv.LINE_AA,4)
+    cv.circle(mask,points[-1],round(16*4.2*z),round(255*power[-1]**2),-1,cv.LINE_AA,4)
+    blend(np.float32([208,249,255]),mask.astype('float32')/255)
+
 def run():
     p=argparse.ArgumentParser()
     p.add_argument('video')
@@ -373,6 +421,7 @@ def run():
                 u=min(1,(i-lead)/duration)
                 draw(f,m,air,ground,cfg['pin'],ix[min(max(0,i-start),end-start)],u*u*(3-2*u),segments,i-end,opacity,fps)
             if i%6==0:print("progress",50+round(49*i/max(1,cap.get(7))),flush=True)
+            club_trail(f,i,fps,cfg.get('club'))
             proc.stdin.write(f.tobytes())
             i+=1
     finally:
