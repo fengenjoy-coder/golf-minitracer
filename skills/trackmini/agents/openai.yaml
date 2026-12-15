@@ -1,0 +1,4 @@
+interface:
+  display_name: "trackmini"
+  short_description: "为单机位高尔夫视频绘制随镜头移动的球路、弹跳与滚动，并校验原片色彩"
+  default_prompt: "使用 $trackmini 只画高尔夫球的飞行、可见弹跳和滚动，严格保持原片色彩，不画杆头。"

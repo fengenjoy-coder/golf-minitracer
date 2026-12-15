@@ -1,4 +1,13 @@
-import cv2 as cv, numpy as np, argparse, json, subprocess, sys
+import argparse
+import json
+import sys
+from pathlib import Path
+
+import cv2 as cv
+import numpy as np
+
+from delivery import can_flatten, deliver, probe
+from landing import marked_segments, through_guides
 cv.setNumThreads(4)
 
 def features(g):
@@ -14,7 +23,7 @@ def features(g):
 def camera(ref,g):
     a,b=ref
     c,d=features(g)
-    pairs=[(m.queryIdx,m.trainIdx) for m,n in cv.BFMatcher().knnMatch(b,d,k=2) if m.distance<.74*n.distance]
+    pairs=[(m.queryIdx,m.trainIdx) for pair in cv.BFMatcher().knnMatch(b,d,k=2) if len(pair)==2 for m,n in [pair] if m.distance<.74*n.distance]
     if len(pairs)<8: raise ValueError('背景匹配不足')
     i,j=np.array(pairs).T
     M,inliers=cv.estimateAffinePartial2D(a[i],c[j],ransacReprojThreshold=max(g.shape)*.002)
@@ -153,7 +162,8 @@ def curves(path,k):
 def ribbon(f,m,points,end,z,widths,opacity,color):
     if end<=0:return
     # Subpixel edges and a continuous taper, independent of reveal time.
-    ids=np.unique(np.r_[np.arange(0,end,6),end])
+    stride = 1 if len(points)<500 else 6
+    ids=np.unique(np.r_[np.arange(0,end,stride),end])
     p=transform(m,points[ids])
     tangent=np.gradient(p,axis=0)
     normal=tangent[:,::-1]*[-1,1]/np.maximum(np.linalg.norm(tangent,axis=1)[:,None],1e-8)
@@ -206,21 +216,25 @@ def steps(segments,elapsed):
         yield name,arc,round(min(1,elapsed/count)*(len(arc)-1))
         elapsed-=count
 
-def draw(f,m,air,ground,pin,end,fade,segments,elapsed,opacity,fps):
+def draw(f,m,air,ground,pin,end,fade,segments,elapsed,opacity,fps,ball_only=False):
     h,w=f.shape[:2]
     z=min(h,w)/1286*np.linalg.norm(m[0,:2])
-    ribbon(f,m,ground,end,z,(13,4.5),(.24,.71),(10,19,17))
-    before=f.copy() if fade<1 else None
-    x,y=np.rint(transform(m,pin)).astype(int)
-    for width,color in [(4,(65,36,9)),(2,(255,242,185))]:
-        cv.ellipse(f,(x,y),(round(23*z),round(6*z)),0,0,360,color,max(1,round(width*z)),cv.LINE_AA)
-    u,v=x-round(65*z),y-round(108*z)
-    cv.polylines(f,[np.int32([[x-9*z,y-10*z],[u,v],[u-24*z,v]])],False,(255,234,157),max(1,round(2*z)),cv.LINE_AA)
-    cv.rectangle(f,(u-round(98*z),v-round(21*z)),(u-round(23*z),v+round(21*z)),(66,33,4),-1)
-    cv.putText(f,'PIN',(u-round(85*z),v+round(9*z)),cv.FONT_HERSHEY_DUPLEX,.77*z,(255,255,255),max(1,round(z*1.6)),cv.LINE_AA)
-    if before is not None:cv.addWeighted(f,fade,before,1-fade,0,f)
+    if not ball_only:
+        ribbon(f,m,ground,end,z,(13,4.5),(.24,.71),(10,19,17))
+        before=f.copy() if fade<1 else None
+        x,y=np.rint(transform(m,pin)).astype(int)
+        for width,color in [(4,(65,36,9)),(2,(255,242,185))]:
+            cv.ellipse(f,(x,y),(round(23*z),round(6*z)),0,0,360,color,max(1,round(width*z)),cv.LINE_AA)
+        u,v=x-round(65*z),y-round(108*z)
+        cv.polylines(f,[np.int32([[x-9*z,y-10*z],[u,v],[u-24*z,v]])],False,(255,234,157),max(1,round(2*z)),cv.LINE_AA)
+        cv.rectangle(f,(u-round(98*z),v-round(21*z)),(u-round(23*z),v+round(21*z)),(66,33,4),-1)
+        cv.putText(f,'PIN',(u-round(85*z),v+round(9*z)),cv.FONT_HERSHEY_DUPLEX,.77*z,(255,255,255),max(1,round(z*1.6)),cv.LINE_AA)
+        if before is not None:cv.addWeighted(f,fade,before,1-fade,0,f)
     if end<=0:return
-    ribbon(f,m,air,end,z,(25,9),(.46,.99),(101,0,247))
+    if ball_only:
+        ribbon(f,m,air,end,z,(17,4),(.97,.88),(190,99,23))
+    else:
+        ribbon(f,m,air,end,z,(25,9),(.46,.99),(101,0,247))
     point=air[end]
     radius=6
     alpha=1.
@@ -228,7 +242,12 @@ def draw(f,m,air,ground,pin,end,fade,segments,elapsed,opacity,fps):
         # Blend the finished stroke and outline together at half opacity.
         under=f.copy()
         for name,arc,j in steps(segments,elapsed):
-            if name=='roll':
+            if ball_only:
+                widths = (3.9, 2.6) if name=='bounce_1' else (2.6, 1.9)
+                if name=='roll':
+                    widths = (1.9, 1.2)
+                ribbon(f,m,arc,j,z,widths,(.97,.91),(190,99,23))
+            elif name=='roll':
                 ribbon(f,m,arc,j,z,(2.7,1.6),(.36,.22),(49,60,27))
             else:
                 factor=1 if name=='bounce_1' else .77
@@ -239,7 +258,7 @@ def draw(f,m,air,ground,pin,end,fade,segments,elapsed,opacity,fps):
         radius=6-3.9*min(1,elapsed/segments[0][1])
         remaining=sum(seg[1] for seg in segments)-elapsed
         alpha=min(1.,max(0.,remaining/(.28*fps)))
-    if alpha:
+    if alpha and not ball_only:
         tip=tuple(np.rint(transform(m,point)*16).astype(int))
         under=f.copy() if alpha<1 else None
         cv.circle(f,tip,max(16,round(radius*z*16)),(255,255,255),-1,cv.LINE_AA,4)
@@ -329,88 +348,124 @@ def club_trail(frame, index, fps, cfg):
     cv.circle(mask,points[-1],round(16*4.2*z),round(255*power[-1]**2),-1,cv.LINE_AA,4)
     blend(np.float32([208,249,255]),mask.astype('float32')/255)
 
-def render_completion(args,cap,cfg,feat,path,sources,fps,W,H):
-    """Opt-in simulation; landing is a reference-frame estimate, not a detection."""
+def render_completion(args,cap,cfg,feat,path,sources,fps,W,H,original):
+    """Only explicit simulation uses these estimates, with a visible label."""
     start=cfg['start']
-    if start>=cap.get(7) or start<0:raise ValueError('Invalid start')
     report={'reference_frame':start,'shape':'SIMULATION','frames':[
         dict(frame=start+i,xy=p.round(2).tolist(),source=s)
         for i,(p,s) in enumerate(zip(path,sources))]}
-    with open(args.output+'.track.json','w') as out:json.dump(report,out,indent=2)
-    cap.set(1,0)
-    cmd=[__import__('os').environ.get('MINITRACK_FFMPEG','ffmpeg'),'-v','error','-n','-f','rawvideo','-pix_fmt','bgr24','-s',f'{W}x{H}','-r',str(fps),'-i','-','-i',args.video,'-map','0:v','-map','1:a?','-c:a','aac','-c:v','libx264','-preset','veryfast','-crf','16','-pix_fmt','yuv420p','-movflags','+faststart',args.output]
-    proc=subprocess.Popen(cmd,stdin=subprocess.PIPE)
-    try:
-        i=0
-        while True:
-            ok,f=cap.read()
-            if not ok:break
-            club_trail(f,i,fps,cfg.get('club'))
-            if i>start:
-                m=camera(feat,cv.cvtColor(f,cv.COLOR_BGR2GRAY))
-                end=min(i-start,len(path)-1)
-                ribbon(f,m,path,end,min(H,W)/1286*np.linalg.norm(m[0,:2]),(25,9),(.46,.99),(101,0,247))
-                cv.putText(f,'SIMULATED BALL FLIGHT',(20,50),0,max(.6,min(H,W)/1000),(255,255,255),2,cv.LINE_AA)
-            proc.stdin.write(f.tobytes())
-            i+=1
-    finally:
-        proc.stdin.close()
-        cap.release()
-        if proc.wait():raise RuntimeError('FFmpeg encoding failed')
+    cap.set(1, start)
+    mats={}
+    for i in range(start,len(original[1])-1):
+        ok,frame=cap.read()
+        if not ok:raise ValueError('Missing camera frame')
+        mats[i]=camera(feat,cv.cvtColor(frame,cv.COLOR_BGR2GRAY))
+    cap.release()
+
+    def paint(f,i):
+        club_trail(f,i,fps,cfg.get('club'))
+        if i>start:
+            m=mats[i]
+            end=min(i-start,len(path)-1)
+            color=(190,99,23) if args.ball_only else (101,0,247)
+            ribbon(f,m,path,end,min(H,W)/1286*np.linalg.norm(m[0,:2]),(25,9),(.46,.99),color)
+            cv.putText(f,'SIMULATED BALL FLIGHT',(20,50),0,max(.6,min(H,W)/1000),(255,255,255),2,cv.LINE_AA)
+    report['delivery']=deliver(args.video,args.output,(H,W),original,paint,0 if cfg.get('club') else start)
+    save_report(args,report)
+
+
+def save_report(args,report):
+    report['ball_only']=args.ball_only
+    with open(args.output+'.track.json','x',encoding='utf-8') as out:
+        json.dump(report,out,indent=2)
+    print(json.dumps(dict(shape=report['shape'],flight_frames=len(report['frames']),
+                          landing=report.get('bounce',{}).get('source','none'),
+                          delivery=report['delivery']),ensure_ascii=False))
+
 
 def run():
-    p=argparse.ArgumentParser()
+    p=argparse.ArgumentParser(prog='trackmini',description='Draw a local golf tracer. MOV = transparent overlay. MP4 = verified lossless SDR.')
     p.add_argument('video')
     p.add_argument('output')
     p.add_argument('--config')
     p.add_argument('--hand',choices=['L','R'])
+    p.add_argument('--ball-only',action='store_true',help='Only the ball, including marked bounces and roll. Suppress club, PIN and ground projection.')
+    p.add_argument('--version',action='version',version='trackmini 1.1.0')
     args=p.parse_args()
+    suffix=Path(args.output).suffix.lower()
+    if suffix not in ('.mov','.mp4'):
+        p.error('Use .mov for transparent graphics or .mp4 for a verified SDR master')
+    if any(Path(args.output+s).exists() for s in ('','.json','.track.json')):
+        p.error('Output or sidecar already exists')
+    original=probe(args.video)
+    if suffix=='.mp4' and not can_flatten(original[0]):
+        p.error('无法保证原片色彩和 HDR 元数据。请改用 .mov 透明层，与原片从第 0 帧对齐。')
+    count=len(original[1])-1
     cap=cv.VideoCapture(args.video)
     if not cap.isOpened():raise ValueError('无法打开视频')
     fps=cap.get(5)
-    cfg=json.load(open(args.config)) if args.config else pick(cap)
+    if args.config:
+        with open(args.config,encoding='utf-8') as inp:
+            cfg=json.load(inp)
+    else:
+        cfg=pick(cap)
     if args.hand:cfg['hand']=args.hand
-    if not args.config:json.dump(cfg,open(args.output+'.json','w'),indent=2)
+    if args.ball_only:cfg.pop('club',None)
+    if not args.config:
+        with open(args.output+'.json','x') as out:json.dump(cfg,out,indent=2)
     start=cfg['start']
+    if type(start) is not int or not 0<=start<count:raise ValueError('Invalid start')
+    prev=start
+    for t,x,y in cfg.get('anchors',[]):
+        if type(t) is not int or not prev<t<count or not np.isfinite([x,y]).all():
+            raise ValueError('Invalid or out-of-order flight anchor')
+        prev=t
     gray=lambda f:cv.cvtColor(f,cv.COLOR_BGR2GRAY)
     ref=gray(get(cap,start))
     H,W=ref.shape
     feat=features(ref)
     simulation=cfg.get('completion')
     if simulation:
+        if type(simulation.get('landing_frame')) is not int or not prev<simulation['landing_frame']<count:
+            raise ValueError('Simulated landing frame must follow all guides and be inside video')
+        if cfg.get('bounce'):
+            raise ValueError('Completion expects an estimated landing. Use anchors for observed bounces.')
         from completion import complete
         observed=[]
         for i,x,y in cfg.get('anchors',[]):
             m=camera(feat,gray(get(cap,i)))
             observed.append([i,*transform(cv.invertAffineTransform(m),[x,y])])
         path,sources=complete(start,cfg['tee'],observed,simulation['landing_frame'],simulation['landing'],simulation['apex_height'])
-        render_completion(args,cap,cfg,feat,path,sources,fps,W,H)
+        render_completion(args,cap,cfg,feat,path,sources,fps,W,H,original)
         return
     times=np.array([start]+[a[0] for a in cfg['anchors']])
     if len(times)<4 or min(np.diff(times))<=0:raise ValueError('至少三个递增帧号的空中及落地点')
     end=times[-1]
-    guides=[cfg['tee']]
-    for i,x,y in cfg['anchors']:
-        m=camera(feat,gray(get(cap,i)))
-        guides.append(transform(cv.invertAffineTransform(m),[x,y]))
-    guides=np.array(guides)
-    # Piecewise cubic Hermite interpolation with shape-preserving tangents.
-    slopes=np.diff(guides,axis=0)/np.diff(times)[:,None]
-    a,b=slopes[:-1],slopes[1:]
-    tangents=np.vstack([slopes[0],np.where(a*b>0,2*a*b/np.where(a+b==0,1,a+b),0),slopes[-1]])
+    lock = cfg.get('lock_marks') is True
+    if lock and not args.ball_only:
+        p.error('lock_marks requires --ball-only')
+    if not lock:
+        guides=[cfg['tee']]
+        for i,x,y in cfg['anchors']:
+            m=camera(feat,gray(get(cap,i)))
+            guides.append(transform(cv.invertAffineTransform(m),[x,y]))
+        guides=np.array(guides)
+        # Piecewise cubic Hermite interpolation with shape-preserving tangents.
+        slopes=np.diff(guides,axis=0)/np.diff(times)[:,None]
+        a,b=slopes[:-1],slopes[1:]
+        tangents=np.vstack([slopes[0],np.where(a*b>0,2*a*b/np.where(a+b==0,1,a+b),0),slopes[-1]])
     points=[];weights=[];matrices=[];residuals=[];previous=None
     cap.set(1,int(start))
-    for i in range(start,int(cap.get(7))):
+    for i in range(start,count):
         ok,frame=cap.read()
         if not ok:break
         g=gray(frame)
         m=camera(feat,g)
-        if i%6==0:print("progress",round(48*(i-start)/max(1,cap.get(7)-start)),flush=True)
         matrices.append(m)
         aligned=warp(g,m)
         residuals.append(None if previous is None else motion(previous,aligned,cfg['pin']))
         previous=aligned
-        if i>end:continue
+        if i>end or lock:continue
         j=max(0,np.searchsorted(times,i)-1)
         dt=times[j+1]-times[j]
         u=(i-times[j])/dt
@@ -418,53 +473,73 @@ def run():
         pt,hit=snap(aligned,ref,pred,max(8,round(min(W,H)*.022)))
         if i in times:pt,hit=pred,4
         points.append(pt);weights.append(hit)
+    if len(matrices)!=count-start:
+        raise ValueError("Incomplete camera track. Check frame timestamps and source decode.")
     matrices=stabilize(matrices,residuals,fps)
     ts=np.arange(start,end+1)
-    pts=np.array(points)
-    weights=np.array(weights,float)
-    base=np.where(weights==0,.19,weights)
-    radii=np.clip((ts-start)*.19,2.5,max(4,fps*.34))
-    for _ in range(2):
-        path=np.array([smooth(t,ts,pts,base,r) for t,r in zip(ts,radii)])
-        residual=np.linalg.norm(path-pts,axis=1)
-        base=np.where((weights==1)&(residual>min(W,H)*.005),.02,base)
-    path[0],path[-1]=guides[0],guides[-1]
+    if lock:
+        xy=np.array([cfg['tee']]+[mark[1:] for mark in cfg['anchors']])
+        air,ix=through_guides(times,xy,matrices)
+        ground=None
+        path=air[ix]
+        weights=np.where(np.isin(ts,times),4,0)
+        base=weights
+    else:
+        # Carry the final observed point into the same coordinate space as all bounces.
+        land_matrix=matrices[int(end)-start]
+        guides[-1]=np.linalg.solve(land_matrix[:2,:2],np.array(cfg['anchors'][-1][1:])-land_matrix[:2,2])
+        pts=np.array(points)
+        weights=np.array(weights,float)
+        base=np.where(weights==0,.19,weights)
+        radii=np.clip((ts-start)*.19,2.5,max(4,fps*.34))
+        for _ in range(2):
+            path=np.array([smooth(t,ts,pts,base,r) for t,r in zip(ts,radii)])
+            residual=np.linalg.norm(path-pts,axis=1)
+            base=np.where((weights==1)&(residual>min(W,H)*.005),.02,base)
+        path[0],path[-1]=guides[0],guides[-1]
+        air,ground,ix=curves(path,cfg.get('depth',13))
+        path=air[ix]
     kind,bend=style(path,cfg.get('hand','R'),cfg.get('thresholds',[.021,.105]))
-    air,ground,ix=curves(path,cfg.get('depth',13))
-    path=air[ix]
     lead=max(0,start-round(fps*cfg.get('pin_lead',2)))
     duration=max(1,min(start-lead,round(fps*cfg.get('pin_fade',.8))))
     report={'shape':kind,'bend':bend,'reference_frame':start,'frames':[dict(frame=int(t),xy=v.round(2).tolist(),source='guide' if w==4 else 'candidate' if q==1 else 'fit') for t,v,w,q in zip(ts,path,weights,base)]}
+    report['lock_marks']=lock
     opts=cfg.get('bounce',{})
-    segments=bounce_arc(path,opts,fps)
-    opacity=float(np.clip(opts.get('opacity',.5),0,1))
+    marked=bool(opts.get('hops') or opts.get('roll'))
+    if marked:
+        segments=marked_segments(opts,path[-1],int(end),matrices,start,(W,H))
+    elif opts.get('simulate') is True or ('seconds' in opts and opts['seconds']>0):
+        segments=bounce_arc(path,opts,fps)
+    else:
+        segments=[]
+    opacity=float(np.clip(opts.get('opacity',.95 if args.ball_only else .5),0,1))
     if segments:
         records=[]
         for j in range(min(sum(seg[1] for seg in segments),len(matrices)-len(path))+1):
             phase,arc,index=list(steps(segments,j))[-1]
             records.append(dict(frame=int(end)+j,phase=phase,xy=arc[index].round(2).tolist()))
-        report['bounce']={'source':'simulation','frames':records}
-    print(kind,bend,'candidates',sum(base==1),flush=True)
-    json.dump(report,open(args.output+'.track.json','w'),indent=2)
+        report['bounce']={'source':'marked_interpolation' if marked else 'simulation','frames':records}
     cap.release()
-    cap=cv.VideoCapture(args.video)
-    cmd=[__import__('os').environ.get('MINITRACK_FFMPEG','ffmpeg'),'-v','error','-n','-f','rawvideo','-pix_fmt','bgr24','-s',f'{W}x{H}','-r',str(fps),'-i','-','-i',args.video,'-map','0:v','-map','1:a?','-c:a','aac','-c:v','libx264','-preset','veryfast','-crf','16','-pix_fmt','yuv420p','-movflags','+faststart',args.output]
-    proc=subprocess.Popen(cmd,stdin=subprocess.PIPE)
-    try:
-        i=0
-        while True:
-            ok,f=cap.read()
-            if not ok:break
-            if i>=lead:
-                m=matrices[i-start] if start<=i else camera(feat,gray(f))
-                u=min(1,(i-lead)/duration)
-                draw(f,m,air,ground,cfg['pin'],ix[min(max(0,i-start),end-start)],u*u*(3-2*u),segments,i-end,opacity,fps)
-            if i%6==0:print("progress",50+round(49*i/max(1,cap.get(7))),flush=True)
-            club_trail(f,i,fps,cfg.get('club'))
-            proc.stdin.write(f.tobytes())
-            i+=1
-    finally:
-        proc.stdin.close()
-        if proc.wait():raise RuntimeError('FFmpeg 编码失败')
+    lead = start if args.ball_only else lead
+    before={}
+    if lead < start:
+        pre=cv.VideoCapture(args.video)
+        pre.set(1,lead)
+        for i in range(lead,start):
+            ok,f=pre.read()
+            if not ok:raise ValueError('Missing pre-impact frame')
+            before[i]=camera(feat,gray(f))
+        pre.release()
 
-if __name__=='__main__':run()
+    def paint(f,i):
+        if i>=lead:
+            m=matrices[i-start][:2] if i>=start else before[i]
+            u=min(1,(i-lead)/duration)
+            draw(f,m,air,ground,cfg['pin'],ix[min(max(0,i-start),end-start)],
+                 u*u*(3-2*u),segments,i-end,opacity,fps,args.ball_only)
+        club_trail(f,i,fps,cfg.get('club'))
+    report['delivery']=deliver(args.video,args.output,(H,W),original,paint,0 if cfg.get('club') else lead)
+    save_report(args,report)
+
+if __name__=='__main__':
+    run()
