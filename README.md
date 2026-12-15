@@ -174,6 +174,16 @@ python -I golf_tracer.py your_swing.mov -o output/test_high \
 5. **地面投影**：针孔相机地面透视单调映射（上升/下落指数统一为 `1.4`），4× 超采样冷蓝 Multiply 混合并同步淡出。
 6. **镜头锁定**：从落地参考帧双向持续刚性特征 KLT + LMEDS 相似变换 + 17 帧 Savitzky-Golay 时域低通。
 
+## minitrack 1.0 · Codex Skill
+
+[Skill and scripts / 操作说明](skills/minitrack/SKILL.md) · A separate, guided workflow with a pink tracer, camera lock, simulated bounces and roll. The existing golf-tracer CLI is unchanged.
+
+将 `skills/minitrack` 复制到 `~/.codex/skills/` 后可使用 `$minitrack`。也可直接在仓库根目录运行下列命令，全程本地渲染。需要 Python 3.9+、NumPy、OpenCV 和支持 libx264 的 FFmpeg。首次交互选点时省略 `--config marks.json`，之后可复用同一原片的标记。
+
+```sh
+sh skills/minitrack/scripts/render.sh input.mov output.mp4 --config marks.json
+```
+
 ## License
 
 MIT License — see [LICENSE](LICENSE).
