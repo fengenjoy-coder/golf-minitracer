@@ -329,6 +329,35 @@ def club_trail(frame, index, fps, cfg):
     cv.circle(mask,points[-1],round(16*4.2*z),round(255*power[-1]**2),-1,cv.LINE_AA,4)
     blend(np.float32([208,249,255]),mask.astype('float32')/255)
 
+def render_completion(args,cap,cfg,feat,path,sources,fps,W,H):
+    """Opt-in simulation; landing is a reference-frame estimate, not a detection."""
+    start=cfg['start']
+    if start>=cap.get(7) or start<0:raise ValueError('Invalid start')
+    report={'reference_frame':start,'shape':'SIMULATION','frames':[
+        dict(frame=start+i,xy=p.round(2).tolist(),source=s)
+        for i,(p,s) in enumerate(zip(path,sources))]}
+    with open(args.output+'.track.json','w') as out:json.dump(report,out,indent=2)
+    cap.set(1,0)
+    cmd=[__import__('os').environ.get('MINITRACK_FFMPEG','ffmpeg'),'-v','error','-n','-f','rawvideo','-pix_fmt','bgr24','-s',f'{W}x{H}','-r',str(fps),'-i','-','-i',args.video,'-map','0:v','-map','1:a?','-c:a','aac','-c:v','libx264','-preset','veryfast','-crf','16','-pix_fmt','yuv420p','-movflags','+faststart',args.output]
+    proc=subprocess.Popen(cmd,stdin=subprocess.PIPE)
+    try:
+        i=0
+        while True:
+            ok,f=cap.read()
+            if not ok:break
+            club_trail(f,i,fps,cfg.get('club'))
+            if i>start:
+                m=camera(feat,cv.cvtColor(f,cv.COLOR_BGR2GRAY))
+                end=min(i-start,len(path)-1)
+                ribbon(f,m,path,end,min(H,W)/1286*np.linalg.norm(m[0,:2]),(25,9),(.46,.99),(101,0,247))
+                cv.putText(f,'SIMULATED BALL FLIGHT',(20,50),0,max(.6,min(H,W)/1000),(255,255,255),2,cv.LINE_AA)
+            proc.stdin.write(f.tobytes())
+            i+=1
+    finally:
+        proc.stdin.close()
+        cap.release()
+        if proc.wait():raise RuntimeError('FFmpeg encoding failed')
+
 def run():
     p=argparse.ArgumentParser()
     p.add_argument('video')
@@ -347,6 +376,16 @@ def run():
     ref=gray(get(cap,start))
     H,W=ref.shape
     feat=features(ref)
+    simulation=cfg.get('completion')
+    if simulation:
+        from completion import complete
+        observed=[]
+        for i,x,y in cfg.get('anchors',[]):
+            m=camera(feat,gray(get(cap,i)))
+            observed.append([i,*transform(cv.invertAffineTransform(m),[x,y])])
+        path,sources=complete(start,cfg['tee'],observed,simulation['landing_frame'],simulation['landing'],simulation['apex_height'])
+        render_completion(args,cap,cfg,feat,path,sources,fps,W,H)
+        return
     times=np.array([start]+[a[0] for a in cfg['anchors']])
     if len(times)<4 or min(np.diff(times))<=0:raise ValueError('至少三个递增帧号的空中及落地点')
     end=times[-1]
