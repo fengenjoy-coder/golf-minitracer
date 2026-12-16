@@ -8,6 +8,8 @@
 
 ## English
 
+> The legacy CLI can convert HDR to SDR. For frame-by-frame color verification, use [trackmini](../README.md#english). Run the commands below from the repository root.
+
 PGA Tour / ESPN **Toptracer-style ball flight tracer** for single-camera golf videos — fully automated, CPU/Apple-Silicon friendly, and NLE-ready (DaVinci Resolve / Premiere / Final Cut / Remotion).
 
 Given a golf swing clip, `golf-tracer` detects the club-ball impact, tracks the ball through its ascent, apex, and descent, fits a smooth trajectory, and renders a **tapered cobalt-blue gradient tracer** with a **perspective ground projection** that stays locked to the scene even during camera zooms and pans.
